@@ -85,3 +85,14 @@ func (c *Config) Put(w Workspace) {
 	}
 	c.Workspaces = append(c.Workspaces, w)
 }
+
+// Delete removes the workspace named name; false when none matched.
+func (c *Config) Delete(name string) bool {
+	for i := range c.Workspaces {
+		if c.Workspaces[i].Name == name {
+			c.Workspaces = append(c.Workspaces[:i], c.Workspaces[i+1:]...)
+			return true
+		}
+	}
+	return false
+}

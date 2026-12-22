@@ -143,10 +143,14 @@ type Shell struct {
 	opened  bool
 	start   tea.Cmd // what setup chose to open; nil shows the picker
 
-	stat     map[string]repo.Status
-	statErr  map[string]error
-	fetching map[string]bool
-	fetchErr map[string]error
+	stat        map[string]repo.Status
+	statErr     map[string]error
+	fetching    map[string]bool
+	fetchErr    map[string]error
+	baseEntries []repo.Entry
+	worktrees   map[string][]repo.Worktree
+	wtFilter    string
+	wtHidden    bool
 	// tried is when a fetch was last started, so a failing one waits a full
 	// autofetch interval like a good one.
 	tried     map[string]time.Time
@@ -345,14 +349,16 @@ func (s *Shell) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 	case startMsg:
 		s.showPicker(ctx)
 	case entriesMsg:
-		s.list.SetItems(m.entries, func(a, b repo.Entry) bool { return a.Path == b.Path })
+		s.baseEntries = m.entries
+		s.rebuildEntries()
 		s.dirtyAllBranches()
-		s.showDetails()
-		cmds := []tea.Cmd{s.refresh(), s.loadChanges()}
+		cmds := []tea.Cmd{s.refresh(), s.refreshWorktrees(), s.loadChanges()}
 		if s.mid == "branches" {
 			cmds = append(cmds, s.loadBranches(false))
 		}
 		return tea.Batch(cmds...)
+	case worktreesMsg:
+		return s.handleWorktrees(m)
 	case statusMsg:
 		prev, had := s.stat[m.path]
 		if m.err != nil {
@@ -428,7 +434,13 @@ func (s *Shell) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 				reload = s.loadBranches(true)
 			}
 		}
-		return tea.Batch(note, s.status(m.path), reload, s.release())
+		cmds := []tea.Cmd{note, s.status(m.path), s.loadWorktrees(m.path), reload, s.release()}
+		for _, wt := range s.worktrees[m.path] {
+			if !wt.Prunable {
+				cmds = append(cmds, s.status(wt.Path))
+			}
+		}
+		return tea.Batch(cmds...)
 	case unlockedMsg:
 		s.held, s.heldThen, s.probed = nil, nil, false
 		s.unlocked = m.err == nil
@@ -612,7 +624,11 @@ func (s *Shell) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 			note = "Failed: " + first
 		}
 		s.dirtyBranch(m.path)
-		cmds := []tea.Cmd{s.bar.Say(note), s.status(m.path)}
+		parent := s.worktreeParent(m.path)
+		cmds := []tea.Cmd{s.bar.Say(note), s.status(m.path), s.loadWorktrees(parent)}
+		if parent != m.path {
+			cmds = append(cmds, s.status(parent))
+		}
 		if s.mid == "branches" {
 			if e, ok := s.list.Selected(); ok && e.Path == m.path {
 				cmds = append(cmds, s.loadBranches(true))
@@ -721,7 +737,7 @@ func (s *Shell) act(ctx *tui.Ctx, key string) (tea.Cmd, bool) {
 		// remote.
 		var paths []string
 		for _, e := range s.list.Items {
-			if st, ok := s.stat[e.Path]; e.Kind == repo.Repo && !e.Excluded && (!ok || len(st.Remotes) > 0) {
+			if st, ok := s.stat[e.Path]; e.Kind == repo.Repo && !e.Excluded && !e.Worktree && (!ok || len(st.Remotes) > 0) {
 				paths = append(paths, e.Path)
 			}
 		}
@@ -845,7 +861,7 @@ func (s *Shell) act(ctx *tui.Ctx, key string) (tea.Cmd, bool) {
 		return s.cleanMerged([]string{e.Path}), true
 	case "cleanall":
 		var paths []string
-		for _, e := range s.list.Items {
+		for _, e := range s.baseEntries {
 			if e.Kind == repo.Repo && !e.Excluded {
 				paths = append(paths, e.Path)
 			}
@@ -872,6 +888,9 @@ func (s *Shell) act(ctx *tui.Ctx, key string) (tea.Cmd, bool) {
 			return func() tea.Msg { return initMsg{e.Path, repo.Init(context.Background(), e.Path)} }
 		})
 	case "x":
+		if have && e.Worktree {
+			return s.bar.Say("Worktrees belong to their parent repository; d removes this worktree"), true
+		}
 		if !have || !s.ws.DirectoryMode() || e.Nested {
 			return s.bar.Say("Exclude works on a directory's own entries; d removes nested ones"), true
 		}
@@ -885,6 +904,8 @@ func (s *Shell) act(ctx *tui.Ctx, key string) (tea.Cmd, bool) {
 		switch {
 		case !have:
 			return nil, true
+		case e.Worktree:
+			return s.removeWorktree(ctx, e), true
 		case e.Nested:
 			s.bar.Confirm(ctx, "Stop including nested "+s.label(e)+"?", func(*tui.Ctx) tea.Cmd {
 				s.ws.Nested = slices.DeleteFunc(s.ws.Nested, func(p string) bool { return p == e.Path })
@@ -1858,8 +1879,8 @@ func (s *Shell) moveBy(d int) {
 }
 
 func (s *Shell) relist() {
-	s.list.SetItems(s.ws.Entries(), func(a, b repo.Entry) bool { return a.Path == b.Path })
-	s.showDetails()
+	s.baseEntries = s.ws.Entries()
+	s.rebuildEntries()
 }
 
 func (s *Shell) setAutofetch(v string) tea.Cmd {
@@ -1914,6 +1935,7 @@ func (s *Shell) refresh() tea.Cmd {
 			cmds = append(cmds, s.status(e.Path))
 		}
 	}
+	cmds = append(cmds, s.refreshWorktrees())
 	return tea.Batch(cmds...)
 }
 
@@ -2021,7 +2043,7 @@ func (s *Shell) due(path string) bool {
 	if s.ws.Autofetch <= 0 || !ok || len(st.Remotes) == 0 || s.fetching[path] {
 		return false
 	}
-	if !slices.ContainsFunc(s.list.Items, func(e repo.Entry) bool { return e.Path == path && !e.Excluded }) {
+	if !slices.ContainsFunc(s.list.Items, func(e repo.Entry) bool { return e.Path == path && !e.Excluded && !e.Worktree }) {
 		return false
 	}
 	last := st.Fetched
@@ -2090,6 +2112,10 @@ func (s *Shell) repoRow(e repo.Entry, name string, w int) string {
 	st, ok := s.stat[path]
 	var age string
 	switch {
+	case e.Worktree && e.Prunable:
+		age = bold.Render("gone")
+	case e.Worktree:
+		age = faint.Render("wt")
 	case s.fetching[path]:
 		age = spinner[s.frame%len(spinner)]
 	case s.fetchErr[path] != nil:
@@ -2131,7 +2157,11 @@ func (s *Shell) repoRow(e repo.Entry, name string, w int) string {
 	if ok && st.Doing != "" {
 		under = bold.Render(doingText(st))
 	}
-	return widget.Line(name, age, w) + "\n" + widget.Line("  "+under, marks, w)
+	indent := "  "
+	if e.Worktree && s.wtFilter == "" {
+		indent = "    "
+	}
+	return widget.Line(name, age, w) + "\n" + widget.Line(indent+under, marks, w)
 }
 
 func padRight(t string, w int) string {
@@ -2240,9 +2270,57 @@ func (s *Shell) showPicker(ctx *tui.Ctx) {
 			return nil
 		}},
 	)
+	if len(s.cfg.Workspaces) > 0 {
+		items = append(items, widget.MenuItem{Label: "Delete workspace…", Do: s.deleteWorkspace})
+	}
 	s.picker.SetItems(items)
 	s.pickerBox.Style.Display = tui.DisplayFlex
 	ctx.Focus("picker")
+}
+
+func (s *Shell) deleteWorkspace(ctx *tui.Ctx) tea.Cmd {
+	if len(s.cfg.Workspaces) == 0 {
+		return s.bar.Say("No saved workspaces to delete")
+	}
+	var items []widget.MenuItem
+	for _, w := range s.cfg.Workspaces {
+		ws := w
+		desc := fmt.Sprintf("%d dirs", len(ws.Dirs))
+		if len(ws.Dirs) == 1 {
+			desc = "1 dir"
+		}
+		if ws.DirectoryMode() {
+			desc = shortPath(ws.Root)
+		}
+		items = append(items, widget.MenuItem{
+			Label: ws.Name,
+			Key:   desc,
+			Do: func(ctx *tui.Ctx) tea.Cmd {
+				s.bar.Confirm(ctx, "Delete workspace "+ws.Name+"? (nothing is deleted on disk)", func(ctx *tui.Ctx) tea.Cmd {
+					s.cfg.Delete(ws.Name)
+					if err := s.cfg.Save(s.cfgPath); err != nil {
+						return s.bar.Say("Not saved: " + err.Error())
+					}
+					if s.ws.Name == ws.Name {
+						if ws.DirectoryMode() {
+							return tea.Batch(s.open(repo.Workspace{Root: ws.Root}), s.bar.Say("Deleted workspace "+ws.Name))
+						}
+						s.ws, s.opened = repo.Workspace{}, false
+						s.baseEntries = nil
+						s.rebuildEntries()
+						s.showPicker(ctx)
+					}
+					return s.bar.Say("Deleted workspace " + ws.Name)
+				})
+				return nil
+			},
+		})
+	}
+	s.menu.SetItems(items)
+	s.menuBox.Title = "Delete workspace"
+	s.menuBox.Style.Display = tui.DisplayFlex
+	ctx.Focus("menu")
+	return nil
 }
 
 // shortPath keeps the last two elements of a path, which is what tells
@@ -2259,6 +2337,9 @@ func shortPath(p string) string {
 // directory mode; in a listed workspace by its own name, or for a nested
 // repository relative to the listed directory holding it.
 func (s *Shell) label(e repo.Entry) string {
+	if e.Worktree {
+		return s.label(repo.Entry{Path: e.Parent}) + " · " + s.worktreeName(e)
+	}
 	if s.ws.DirectoryMode() {
 		return e.Name(s.ws.Root)
 	}
@@ -2314,11 +2395,18 @@ func (s *Shell) detailsText() string {
 	b.WriteString(bold.Render(s.label(e)) + "\n" + faint.Render(e.Path) + "\n\n")
 	switch e.Kind {
 	case repo.Repo:
+		if e.Worktree {
+			b.WriteString(faint.Render(fmt.Sprintf("%-9s", "Worktree")) + "linked to " + s.label(repo.Entry{Path: e.Parent}) + "\n")
+		}
 		b.WriteString(s.repoDetails(e.Path))
 	case repo.Plain:
 		b.WriteString("Plain directory, not under git yet. i runs git init in it.")
 	case repo.Missing:
-		b.WriteString("Missing: the directory is gone or moved. d takes it out of the workspace.")
+		if e.Worktree {
+			b.WriteString("Missing worktree directory. d prunes it.")
+		} else {
+			b.WriteString("Missing: the directory is gone or moved. d takes it out of the workspace.")
+		}
 	}
 	if e.Nested {
 		b.WriteString(", nested inside another entry. d stops including it.")
@@ -2701,9 +2789,11 @@ func (s *Shell) statusLine() string {
 		e, _ := s.list.Selected()
 		return "Moving " + bold.Render(s.label(e)) + " · ↑↓ moves · enter keeps · esc puts back"
 	}
-	repos, plain, excluded := 0, 0, 0
+	repos, plain, excluded, worktrees := 0, 0, 0, 0
 	for _, e := range s.list.Items {
 		switch {
+		case e.Worktree:
+			worktrees++
 		case e.Excluded:
 			excluded++
 		case e.Kind == repo.Repo:
@@ -2713,8 +2803,14 @@ func (s *Shell) statusLine() string {
 		}
 	}
 	counts := fmt.Sprintf("%d repos · %d plain", repos, plain)
+	if worktrees > 0 {
+		counts += fmt.Sprintf(" · %d %s", worktrees, plural(worktrees, "worktree", "worktrees"))
+	}
 	if excluded > 0 {
 		counts += fmt.Sprintf(" · %d excluded", excluded)
+	}
+	if s.wtFilter != "" {
+		counts = "worktree: " + bold.Render(s.wtFilter) + " · " + counts
 	}
 	if s.ws.Autofetch > 0 {
 		counts += " · autofetch " + shortDur(s.ws.Autofetch)
@@ -2740,13 +2836,19 @@ type EntryList struct {
 
 func (l *EntryList) Title() string {
 	s := l.shell
+	var title string
 	switch {
 	case !s.opened:
 		return "Workspace"
 	case s.ws.Saved():
-		return s.ws.Name
+		title = s.ws.Name
+	default:
+		title = "Browse " + shortPath(s.ws.Root)
 	}
-	return "Browse " + shortPath(s.ws.Root)
+	if s.wtFilter != "" {
+		return title + " · " + s.wtFilter
+	}
+	return title
 }
 
 func newEntryList(s *Shell) *EntryList {
@@ -2765,7 +2867,10 @@ func newEntryList(s *Shell) *EntryList {
 			kind = "nested"
 		}
 		name := s.label(e)
-		if sel, ok := s.list.Selected(); s.moving && ok && s.ws.Holder(e) == s.ws.Holder(sel) {
+		if e.Worktree {
+			name = s.worktreeRowName(e)
+		}
+		if sel, ok := s.list.Selected(); s.moving && ok && !e.Worktree && s.ws.Holder(e) == s.ws.Holder(sel) {
 			name = "↕ " + name
 		}
 		if e.Excluded {
@@ -2773,6 +2878,9 @@ func newEntryList(s *Shell) *EntryList {
 		}
 		if e.Kind == repo.Repo && !e.Excluded {
 			return s.repoRow(e, name, w)
+		}
+		if e.Worktree && e.Prunable {
+			return widget.Line(name, bold.Render("gone"), w) + "\n    " + faint.Render("missing worktree")
 		}
 		return name + "\n  " + faint.Render(kind)
 	}
@@ -3236,6 +3344,7 @@ func tree(s *Shell, pickFirst bool) *tui.Node {
 	s.stat, s.statErr, s.repoLogs = map[string]repo.Status{}, map[string]error{}, map[string]repoLog{}
 	s.fetching, s.fetchErr, s.tried = map[string]bool{}, map[string]error{}, map[string]time.Time{}
 	s.brCache, s.brDirty, s.brRefined = map[string]repo.Branches{}, map[string]bool{}, map[string]bool{}
+	s.worktrees = map[string][]repo.Worktree{}
 	s.jobs = make(chan struct{}, gitJobs)
 	s.branches = newBranchList(s)
 	s.changes = newChangeList(s)
@@ -3361,7 +3470,9 @@ func (s *Shell) Commands() []tui.CommandGroup {
 				return nil
 			}},
 			s.cmd("Save as workspace", "s"),
+			{Label: "Delete workspace…", Do: s.deleteWorkspace},
 			s.cmd("Add directory", "a"),
+			{Label: "Worktree filter…", Do: s.pickWorktreeFilter},
 			{Label: "Clean merged branches in workspace", Do: s.key("cleanall")},
 			s.cmd("Quit", "q"),
 		}},
@@ -3408,11 +3519,25 @@ func (s *Shell) repoCommands() tui.CommandGroup {
 			tui.Command{Label: "Rebase " + st.Branch + " onto…", Do: func(ctx *tui.Ctx) tea.Cmd { return s.pickRef(ctx, path, true) }},
 			tui.Command{Label: "Merge into " + st.Branch + "…", Do: func(ctx *tui.Ctx) tea.Cmd { return s.pickRef(ctx, path, false) }})
 	}
-	return tui.CommandGroup{Name: g.Name, Commands: append(g.Commands,
+	parent := e.Path
+	if e.Worktree {
+		parent = e.Parent
+	}
+	extra := []tui.Command{
 		s.cmd("New branch…", "n"),
+		{Label: "New worktree…", Do: func(ctx *tui.Ctx) tea.Cmd { return s.addWorktree(ctx, parent) }},
+	}
+	if e.Worktree {
+		extra = append(extra, s.cmd("Remove worktree…", "d"))
+	}
+	if len(s.worktrees[parent]) > 0 {
+		extra = append(extra, tui.Command{Label: "Prune stale worktrees", Do: func(*tui.Ctx) tea.Cmd { return s.pruneWorktrees(parent) }})
+	}
+	extra = append(extra,
 		s.cmd("Clean merged branches in this repo", "D"),
 		s.cmd("Stash all changes", "z"),
-		s.cmd("Pop latest stash", "Z"))}
+		s.cmd("Pop latest stash", "Z"))
+	return tui.CommandGroup{Name: g.Name, Commands: append(g.Commands, extra...)}
 }
 
 // pickRef asks which branch to rebase path's current branch onto, or to
@@ -3492,6 +3617,11 @@ func (l *EntryList) Commands() []tui.CommandGroup {
 	e, ok := l.Selected()
 	if !ok {
 		return nil
+	}
+	if e.Worktree {
+		return []tui.CommandGroup{s.repoCommands(), {Name: s.label(e), Commands: []tui.Command{
+			s.cmd("Remove worktree…", "d"),
+		}}}
 	}
 	var cs []tui.Command
 	switch {

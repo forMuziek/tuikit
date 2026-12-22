@@ -49,6 +49,10 @@ type Entry struct {
 	Kind     Kind
 	Nested   bool
 	Excluded bool
+	// Worktree is set for a linked worktree listed under Parent.
+	Worktree bool
+	Parent   string
+	Prunable bool
 }
 
 // Name is the entry's path relative to base, or its own name when that fails.

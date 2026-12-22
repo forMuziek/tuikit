@@ -90,7 +90,7 @@ gitt -w NAME                 # open a saved workspace
 gitt -config FILE            # workspaces file, default %AppData%\tui\gitt.yaml (~/.config/tui/gitt.yaml)
 ```
 
-Needs `git` on PATH.
+Needs Git 2.41 or newer on PATH.
 
 ## Running weather
 

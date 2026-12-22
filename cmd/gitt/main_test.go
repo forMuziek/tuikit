@@ -1095,3 +1095,105 @@ func TestRepoListShortcutsResetAndLocalUnpushed(t *testing.T) {
 		t.Errorf("expected cached branches for %s, got %s", app, d.shell.brPath)
 	}
 }
+
+func TestWorktreesInGitt(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	os.WriteFile(cfg, []byte("[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n"), 0o644)
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	root := t.TempDir()
+	ws := filepath.Join(root, "ws")
+	wtsDir := filepath.Join(root, "wts")
+	api := filepath.Join(ws, "api")
+	web := filepath.Join(ws, "web")
+	bareAPI := filepath.Join(root, "api.git")
+	bareWeb := filepath.Join(root, "web.git")
+	os.MkdirAll(api, 0o755)
+	os.MkdirAll(web, 0o755)
+	os.MkdirAll(wtsDir, 0o755)
+	must(t, root, "init", "--bare", bareAPI)
+	must(t, root, "init", "--bare", bareWeb)
+
+	initRepo := func(dir, bare string) {
+		must(t, dir, "init")
+		must(t, dir, "remote", "add", "origin", bare)
+		os.WriteFile(filepath.Join(dir, "main.txt"), []byte("base\n"), 0o644)
+		must(t, dir, "add", "main.txt")
+		must(t, dir, "commit", "-m", "init")
+		must(t, dir, "push", "-u", "origin", "main")
+	}
+	initRepo(api, bareAPI)
+	initRepo(web, bareWeb)
+
+	// Two worktrees on api (feat-auth + agent-b) and one matching worktree on web (feat-auth).
+	apiAuth := filepath.Join(wtsDir, "api-feat-auth")
+	apiB := filepath.Join(wtsDir, "api-agent-b")
+	webAuth := filepath.Join(wtsDir, "web-feat-auth")
+	must(t, api, "worktree", "add", "-b", "feat-auth", apiAuth)
+	must(t, api, "worktree", "add", "-b", "agent-b", apiB)
+	must(t, web, "worktree", "add", "-b", "feat-auth", webAuth)
+
+	// Commit + dirty file in api's feat-auth worktree; dirty file in web's feat-auth.
+	os.WriteFile(filepath.Join(apiAuth, "auth.go"), []byte("package auth\n"), 0o644)
+	must(t, apiAuth, "add", "auth.go")
+	must(t, apiAuth, "commit", "-m", "add auth")
+	os.WriteFile(filepath.Join(apiAuth, "wip.go"), []byte("package auth\n"), 0o644)
+	os.WriteFile(filepath.Join(webAuth, "login.ts"), []byte("export {}\n"), 0o644)
+
+	d := start(t, filepath.Join(t.TempDir(), "gitt.yaml"), ws)
+	d.send(tea.WindowSizeMsg{Width: 150, Height: 22})
+	d.keys(tea.KeyEscape)
+
+	// Linked worktrees appear indented under their parent repos with wt, ↑1*, ±1.
+	d.screen("worktrees listed", "api", "↳ api-feat-auth", "↳ api-agent-b", "web", "↳ web-feat-auth", "↑1*", "±1", "3 worktrees")
+
+	// Arrow onto api's feat-auth worktree: details show linked parent, unpushed commit, and changes.
+	for range 5 {
+		if e, ok := d.shell.list.Selected(); ok && e.Path == filepath.Clean(apiAuth) {
+			break
+		}
+		d.keys(tea.KeyDown)
+	}
+	d.screen("worktree selected", "linked to api", "wip.go", "Unpushed (no upstream) (1)", "add auth")
+
+	// Workspace-wide worktree filter narrows to feat-auth across both repos.
+	d.send(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	d.keys("worktree filter", tea.KeyEnter)
+	d.screen("filter menu", "Worktrees", "feat-auth", "2 repos", "agent-b", "1 repo")
+	d.keys(tea.KeyEnter) // feat-auth is first (2 repos > 1 repo)
+	d.screen("filtered to feat-auth", "Worktree filter: feat-auth", "api ↳ api-feat-auth", "web ↳ web-feat-auth", "!api-agent-b")
+
+	// Clear filter back to full list.
+	d.send(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	d.keys("worktree filter", tea.KeyEnter)
+	d.screen("clear option", "Show all (clear worktree filter)")
+	d.keys(tea.KeyEnter)
+	d.screen("filter cleared", "Worktree filter cleared", "↳ api-agent-b")
+
+	// Removing a dirty worktree warns about uncommitted changes and removes it on y.
+	for range 6 {
+		if e, ok := d.shell.list.Selected(); ok && e.Path == filepath.Clean(apiAuth) {
+			break
+		}
+		d.keys(tea.KeyDown)
+	}
+	d.keys("d")
+	d.screen("dirty remove asks", "Remove worktree feat-auth with 1 uncommitted file?")
+	d.keys("y")
+	d.screen("worktree removed", "Removed worktree feat-auth", "!↳ api-feat-auth", "↳ api-agent-b")
+
+	// Save and delete a workspace via Ctrl+P.
+	d.keys("s", tea.KeyEnter)
+	d.screen("saved workspace", "Saved ws")
+	d.send(tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl})
+	d.keys("delete workspace", tea.KeyEnter)
+	d.screen("delete workspace menu", "Delete workspace", "ws")
+	d.keys(tea.KeyEnter)
+	d.screen("delete workspace confirms", "Delete workspace ws? (nothing is deleted on disk)")
+	d.keys("y")
+	d.screen("workspace deleted", "Deleted workspace ws", "Browse")
+	if _, ok := d.shell.cfg.Find("ws"); ok {
+		t.Error("ws still in config after delete")
+	}
+}
