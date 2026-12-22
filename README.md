@@ -90,7 +90,7 @@ gitt -w NAME                 # open a saved workspace
 gitt -config FILE            # workspaces file, default %AppData%\tui\gitt.yaml (~/.config/tui/gitt.yaml)
 ```
 
-Needs Git 2.41 or newer on PATH.
+Needs Git 2.48 or newer on PATH. Runs by shelling out to your local `git` CLI, so your existing config, SSH keys, and credentials are used directly (nothing is stored or sent elsewhere).
 
 ## Running weather
 
