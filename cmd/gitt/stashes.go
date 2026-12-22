@@ -184,10 +184,10 @@ func (s *Shell) stashOp(ctx *tui.Ctx, key string) tea.Cmd {
 	path, ref := s.stPath, x.Ref
 	switch key {
 	case "space":
-		return s.op(path, "Applying "+ref+"…", "Applied "+ref+"; it stays in the stash (p pops instead)",
+		return s.stashOpRun(path, "Applying "+ref+"…", "Applied "+ref+"; it stays in the stash (p pops instead)", "apply",
 			func(ctx context.Context) (string, error) { return repo.StashApply(ctx, path, ref) })
 	case "p":
-		return s.op(path, "Popping "+ref+"…", "Popped "+ref,
+		return s.stashOpRun(path, "Popping "+ref+"…", "Popped "+ref, "pop",
 			func(ctx context.Context) (string, error) { return repo.StashPopRef(ctx, path, ref) })
 	}
 	s.bar.Confirm(ctx, fmt.Sprintf("Drop %s (%s)? Its changes are gone.", ref, x.Message), func(*tui.Ctx) tea.Cmd {

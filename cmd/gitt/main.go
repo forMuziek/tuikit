@@ -22,8 +22,9 @@ import (
 )
 
 var (
-	faint = lipgloss.NewStyle().Faint(true)
-	bold  = lipgloss.NewStyle().Bold(true)
+	faint    = lipgloss.NewStyle().Faint(true)
+	bold     = lipgloss.NewStyle().Bold(true)
+	errStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1"))
 )
 
 type (
@@ -102,6 +103,8 @@ type (
 	opMsg      struct {
 		path, done, out string
 		err             error
+		warn            bool
+		showChanges     bool
 	}
 	historyMsg struct {
 		path, ref string
@@ -619,13 +622,23 @@ func (s *Shell) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 			})
 		}
 		note := m.done
+		isErr := m.err != nil || m.warn
 		if m.err != nil {
 			first, _, _ := strings.Cut(m.err.Error(), "\n")
 			note = "Failed: " + first
 		}
+		if m.showChanges {
+			if e, ok := s.list.Selected(); ok && e.Path == m.path {
+				s.setMid("changes")
+			}
+		}
 		s.dirtyBranch(m.path)
 		parent := s.worktreeParent(m.path)
-		cmds := []tea.Cmd{s.bar.Say(note), s.status(m.path), s.loadWorktrees(parent)}
+		say := s.bar.Say(note)
+		if isErr {
+			say = s.sayErr(note)
+		}
+		cmds := []tea.Cmd{say, s.status(m.path), s.loadWorktrees(parent)}
 		if parent != m.path {
 			cmds = append(cmds, s.status(parent))
 		}
@@ -1002,6 +1015,10 @@ func (s *Shell) cleanMerged(paths []string) tea.Cmd {
 	}))
 }
 
+func (s *Shell) sayErr(text string) tea.Cmd {
+	return s.bar.Say(errStyle.Render(text))
+}
+
 // op runs a git command on a repository in the background, says doing at
 // once and done (or the error) when it ends, then re-reads the repository.
 func (s *Shell) op(path, doing, done string, f func(context.Context) (string, error)) tea.Cmd {
@@ -1009,7 +1026,25 @@ func (s *Shell) op(path, doing, done string, f func(context.Context) (string, er
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		out, err := f(ctx)
-		return opMsg{path, done, out, err}
+		return opMsg{path: path, done: done, out: out, err: err}
+	}))
+}
+
+// stashOpRun runs a stash apply or pop; a conflict leaves the stash in place
+// and switches the middle pane to changes with a bold red warning.
+func (s *Shell) stashOpRun(path, doing, done, kind string, f func(context.Context) (string, error)) tea.Cmd {
+	return tea.Batch(s.bar.Say(doing), s.job(func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		out, err := f(ctx)
+		if err != nil {
+			if st, e := repo.ReadStatus(ctx, path); e == nil && st.Conflicts > 0 {
+				note := fmt.Sprintf("Stash %s hit %d %s (stash kept): resolve in changes (c), 1 2 3 pick sides",
+					kind, st.Conflicts, plural(st.Conflicts, "conflict", "conflicts"))
+				return opMsg{path: path, done: note, out: out, warn: true, showChanges: true}
+			}
+		}
+		return opMsg{path: path, done: done, out: out, err: err}
 	}))
 }
 
@@ -1073,7 +1108,7 @@ func (s *Shell) repoOp(ctx *tui.Ctx, key string) tea.Cmd {
 	case "z":
 		return s.op(path, "Stashing…", "Stashed every change in "+name, func(ctx context.Context) (string, error) { return repo.Stash(ctx, path) })
 	case "Z":
-		return s.op(path, "Popping the stash…", "Popped the latest stash", func(ctx context.Context) (string, error) { return repo.StashPop(ctx, path) })
+		return s.stashOpRun(path, "Popping the stash…", "Popped the latest stash", "pop", func(ctx context.Context) (string, error) { return repo.StashPop(ctx, path) })
 	case ">", "<":
 		doing := st.Doing
 		switch {
@@ -1091,6 +1126,11 @@ func (s *Shell) repoOp(ctx *tui.Ctx, key string) tea.Cmd {
 				func(ctx context.Context) (string, error) { return repo.Abort(ctx, path, doing) })
 		})
 	case "n":
+		if st.Conflicts > 0 {
+			s.setMid("changes")
+			return s.sayErr(fmt.Sprintf("Cannot create a branch with %d %s: resolve in changes (c) first",
+				st.Conflicts, plural(st.Conflicts, "conflict", "conflicts")))
+		}
 		from, shown := "HEAD", branchName(st)
 		if x, ok := s.branches.Selected(); ok && s.lastList == "branches" && s.brPath == path {
 			from, shown = x.Ref, x.Ref
@@ -1133,14 +1173,14 @@ func (s *Shell) stoppable(path, doing string, done func(out string) string, f fu
 		defer cancel()
 		out, err := f(ctx)
 		if err == nil {
-			return opMsg{path, done(out), out, nil}
+			return opMsg{path: path, done: done(out), out: out}
 		}
 		if st, e := repo.ReadStatus(ctx, path); e == nil && st.Doing != "" {
 			note := fmt.Sprintf("%s stopped at %d %s: c shows them, 1 2 3 pick sides, > goes on, < aborts",
 				capital(doingText(st)), st.Conflicts, plural(st.Conflicts, "conflict", "conflicts"))
-			return opMsg{path, note, out, nil}
+			return opMsg{path: path, done: note, out: out, warn: true}
 		}
-		return opMsg{path, "", out, err}
+		return opMsg{path: path, out: out, err: err}
 	}))
 }
 
@@ -1209,6 +1249,9 @@ func doingText(st repo.Status) string {
 	case repo.DoingMerge:
 		return "merging into " + branchName(st)
 	case repo.DoingRebase:
+		if st.RebaseStep > 0 && st.RebaseTotal > 0 {
+			return fmt.Sprintf("rebasing %s (%d/%d)", st.Rebasing, st.RebaseStep, st.RebaseTotal)
+		}
 		return "rebasing " + st.Rebasing
 	case repo.DoingCherryPick:
 		return "cherry-picking onto " + branchName(st)
@@ -1445,9 +1488,14 @@ func (s *Shell) startCommit(ctx *tui.Ctx, amend bool) tea.Cmd {
 			conflicts++
 		}
 	}
+	st := s.stat[e.Path]
 	switch {
 	case conflicts > 0:
 		return s.bar.Say("Resolve the conflicts first: space marks a file resolved")
+	case st.Doing != "" && !amend:
+		s.commit.err = ""
+		s.openContinueCommit(ctx, e.Path, s.label(e), st)
+		return nil
 	case staged == 0 && !amend:
 		return s.bar.Say("Nothing staged: space stages the selected file, + stages all")
 	}
@@ -1473,6 +1521,28 @@ func (s *Shell) startCommit(ctx *tui.Ctx, amend bool) tea.Cmd {
 	return nil
 }
 
+func (s *Shell) openContinueCommit(ctx *tui.Ctx, path, name string, st repo.Status) {
+	doing := st.Doing
+	s.commit.title = "Continue " + doingText(st)
+	s.commit.footHint = "ctrl+s continues · esc cancels"
+	s.commit.Set(st.DoingMsg)
+	s.commit.submit = func(ctx *tui.Ctx, v string) tea.Cmd {
+		if strings.TrimSpace(s.commit.subject.Value()) == "" {
+			s.commit.err = "The message is empty"
+			return nil
+		}
+		s.closeCommit(ctx)
+		return s.stoppable(path, "Going on with the "+doing+"…", func(string) string { return "Finished the " + doing + " in " + name },
+			func(ctx context.Context) (string, error) { return repo.ContinueWithMessage(ctx, path, doing, v) })
+	}
+	s.commit.cancel = func(ctx *tui.Ctx) tea.Cmd {
+		s.closeCommit(ctx)
+		return nil
+	}
+	s.commitBox.Style.Display = tui.DisplayFlex
+	ctx.Focus("commit")
+}
+
 func (s *Shell) openCommit(ctx *tui.Ctx, path, msg string, staged int, amend bool) {
 	if staged < 0 {
 		staged = 0
@@ -1487,6 +1557,7 @@ func (s *Shell) openCommit(ctx *tui.Ctx, path, msg string, staged int, amend boo
 	if amend {
 		s.commit.title = fmt.Sprintf("Amend last commit on %s · %d more staged", branch, staged)
 	}
+	s.commit.footHint = ""
 	s.commit.Set(msg)
 	s.commit.submit = func(ctx *tui.Ctx, v string) tea.Cmd {
 		if strings.TrimSpace(s.commit.subject.Value()) == "" {
@@ -2136,6 +2207,9 @@ func (s *Shell) repoRow(e repo.Entry, name string, w int) string {
 			under = doingText(st)
 		}
 		var m []string
+		if st.Conflicts > 0 {
+			m = append(m, errStyle.Render(fmt.Sprintf("!%d", st.Conflicts)))
+		}
 		switch {
 		case st.Ahead > 0:
 			m = append(m, fmt.Sprintf("↑%d", st.Ahead))
@@ -2465,11 +2539,14 @@ func (s *Shell) repoDetails(path string) string {
 	}
 	row("Branch", branch)
 	if st.Doing != "" {
-		left := "no conflicts left · > goes on, < aborts"
+		left := "no conflicts left · > continues, C edits & continues, < aborts"
 		if st.Conflicts > 0 {
 			left = fmt.Sprintf("%d %s left · < aborts", st.Conflicts, plural(st.Conflicts, "conflict", "conflicts"))
 		}
 		row("Stopped", bold.Render(doingText(st))+" · "+left)
+		if subj, _, _ := strings.Cut(st.DoingMsg, "\n"); subj != "" {
+			row("", quoted(subj))
+		}
 	}
 	switch {
 	case st.Upstream == "" && st.Unpushed > 0:
@@ -3084,13 +3161,14 @@ func (l *ChangeList) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 // Enter, Tab or Down leave the message, Up on the first line or Shift+Tab
 // return to it.
 type CommitBox struct {
-	subject widget.Input
-	body    widget.TextArea
-	inBody  bool
-	title   string
-	err     string
-	submit  func(ctx *tui.Ctx, msg string) tea.Cmd
-	cancel  func(ctx *tui.Ctx) tea.Cmd
+	subject  widget.Input
+	body     widget.TextArea
+	inBody   bool
+	title    string
+	footHint string
+	err      string
+	submit   func(ctx *tui.Ctx, msg string) tea.Cmd
+	cancel   func(ctx *tui.Ctx) tea.Cmd
 }
 
 func (b *CommitBox) Focusable() bool { return true }
@@ -3177,7 +3255,11 @@ func (b *CommitBox) Render(ctx *tui.Ctx, w, h int) string {
 	} else {
 		body = faint.Render(ansi.Truncate(b.body.Placeholder, w, "…"))
 	}
-	foot := faint.Render("ctrl+s commits · esc keeps the draft")
+	hint := b.footHint
+	if hint == "" {
+		hint = "ctrl+s commits · esc keeps the draft"
+	}
+	foot := faint.Render(hint)
 	if n := len([]rune(strings.TrimSpace(b.subject.Value()))); n > 50 {
 		foot = faint.Render(fmt.Sprintf("message %d chars, 50 is usual · ", n)) + foot
 	}
@@ -3509,8 +3591,12 @@ func (s *Shell) repoCommands() tui.CommandGroup {
 			s.cmd("Unstage all", "-"),
 			tui.Command{Label: "Discard every change…", Do: s.key("discardall")})
 	}
+	commitLabel := "Commit…"
+	if st.Doing != "" {
+		commitLabel = "Continue " + st.Doing + " (with message)…"
+	}
 	g.Commands = append(g.Commands,
-		s.cmd("Commit…", "C"),
+		s.cmd(commitLabel, "C"),
 		tui.Command{Label: "Amend last commit…", Do: s.key("amend")})
 	if st.Branch != "" {
 		path := e.Path

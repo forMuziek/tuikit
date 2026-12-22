@@ -1197,3 +1197,91 @@ func TestWorktreesInGitt(t *testing.T) {
 		t.Error("ws still in config after delete")
 	}
 }
+
+func TestRebaseContinueWithMessage(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	os.WriteFile(cfg, []byte("[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n"), 0o644)
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	os.MkdirAll(app, 0o755)
+	must(t, app, "init")
+	write := func(name, body, msg string) {
+		os.WriteFile(filepath.Join(app, name), []byte(body), 0o644)
+		must(t, app, "add", name)
+		must(t, app, "commit", "-m", msg)
+	}
+	write("f", "base\n", "base")
+	must(t, app, "switch", "-c", "feature")
+	write("f", "feat-one\n", "feat conflicting commit")
+	write("g", "second\n", "feat second commit")
+	must(t, app, "switch", "main")
+	write("f", "main-one\n", "main conflicting commit")
+	must(t, app, "switch", "feature")
+
+	d := start(t, filepath.Join(t.TempDir(), "gitt.yaml"), root)
+	d.send(tea.WindowSizeMsg{Width: 150, Height: 20})
+	d.keys(tea.KeyEscape)
+	d.keys("b")
+	for range 5 {
+		if x, ok := d.shell.branches.Selected(); ok && x.Name == "main" {
+			break
+		}
+		d.keys(tea.KeyDown)
+	}
+	d.keys("R", "y")
+	d.screen("rebase stopped", "Rebasing feature (1/2) stopped at 1 conflict")
+	d.keys(tea.KeyEscape)
+	d.screen("stopped details show commit msg", "rebasing feature (1/2)", "feat conflicting commit")
+
+	// Resolve conflict in changes pane, then press C: commit box pre-fills the conflicting commit's message.
+	d.keys("c")
+	d.screen("conflicted file", "Conflicted (1)", "1 HEAD")
+	d.keys("2")
+	d.screen("resolved hint", "staged as resolved · > continues, C edits & continues")
+	d.keys("C")
+	d.screen("continue commit box prefilled", "Continue rebasing feature (1/2)", "feat conflicting commit", "ctrl+s continues")
+	d.send(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	d.screen("rebase finished", "Finished the rebase in app")
+
+	out, _ := repo.Git(context.Background(), app, "log", "-2", "--format=%s")
+	if out != "feat second commit\nfeat conflicting commit" {
+		t.Errorf("log after continue = %q", out)
+	}
+}
+
+func TestStashPopConflict(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "gitconfig")
+	os.WriteFile(cfg, []byte("[user]\n\tname = test\n\temail = test@example.invalid\n[init]\n\tdefaultBranch = main\n"), 0o644)
+	t.Setenv("GIT_CONFIG_GLOBAL", cfg)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	os.MkdirAll(app, 0o755)
+	must(t, app, "init")
+	os.WriteFile(filepath.Join(app, "f"), []byte("base\n"), 0o644)
+	must(t, app, "add", "f")
+	must(t, app, "commit", "-m", "base")
+
+	// Stash an edit, commit a conflicting edit on main, then pop in gitt.
+	os.WriteFile(filepath.Join(app, "f"), []byte("stashed\n"), 0o644)
+	must(t, app, "stash", "push")
+	os.WriteFile(filepath.Join(app, "f"), []byte("pulled\n"), 0o644)
+	must(t, app, "add", "f")
+	must(t, app, "commit", "-m", "pulled")
+
+	d := start(t, filepath.Join(t.TempDir(), "gitt.yaml"), root)
+	d.send(tea.WindowSizeMsg{Width: 150, Height: 20})
+	d.keys(tea.KeyEscape)
+	// Switch middle pane to branches first to verify stash pop conflict flips it to changes.
+	d.keys("b", tea.KeyEscape)
+	d.keys("Z")
+	d.screen("stash pop conflict", "Stash pop hit 1 conflict (stash kept)", "app · changes", "Conflicted (1)", "main               !1 ±1")
+
+	// Pressing n refuses immediately without opening the branch name prompt.
+	d.keys("n")
+	d.screen("new branch refused upfront", "Cannot create a branch with 1 conflict", "!New branch from")
+}

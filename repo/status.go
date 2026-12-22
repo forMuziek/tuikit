@@ -28,9 +28,13 @@ type Status struct {
 	// Fetched is when FETCH_HEAD was last written; zero if never.
 	Fetched time.Time
 	// Doing is what git stopped in the middle of (DoingMerge, DoingRebase…),
-	// empty when nothing; Rebasing is the branch a rebase is on.
-	Doing    string
-	Rebasing string
+	// empty when nothing; Rebasing is the branch a rebase is on, DoingMsg is
+	// git's prepared commit message, and RebaseStep/RebaseTotal count commits.
+	Doing       string
+	Rebasing    string
+	DoingMsg    string
+	RebaseStep  int
+	RebaseTotal int
 }
 
 // ReadStatus runs git status, git remote and looks at FETCH_HEAD.
@@ -82,7 +86,7 @@ func ReadStatus(ctx context.Context, dir string) (Status, error) {
 		}
 	}
 	// Worktrees and submodules keep these outside dir/.git, so ask git.
-	names := []string{"FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
+	names := []string{"FETCH_HEAD", "MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
 		"rebase-apply/applying"}
 	var args []string
 	for _, n := range names {
@@ -103,7 +107,7 @@ func ReadStatus(ctx context.Context, dir string) (Status, error) {
 				s.Fetched = st.ModTime()
 			}
 		}
-		s.Doing, s.Rebasing = readDoing(dir, paths)
+		s.Doing, s.Rebasing, s.DoingMsg, s.RebaseStep, s.RebaseTotal = readDoing(dir, paths)
 	}
 	return s, nil
 }

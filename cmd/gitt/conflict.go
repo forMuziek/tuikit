@@ -216,6 +216,9 @@ func (s *Shell) resolved(m resolvedMsg) tea.Cmd {
 		note = m.file + ": took " + kept + "'s version; staged as resolved"
 	case m.left == 0:
 		note = fmt.Sprintf("Kept %s; no conflict left in %s, staged as resolved", kept, m.file)
+		if st := s.stat[m.path]; st.Doing != "" && st.Conflicts <= 1 {
+			note += " · > continues, C edits & continues"
+		}
 	default:
 		note = fmt.Sprintf("Conflict %d of %d: kept %s; %d left, ] goes to the next", m.block+1, m.total, kept, m.left)
 	}
