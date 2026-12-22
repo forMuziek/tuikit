@@ -1,0 +1,14 @@
+# Builds go to bin/
+/bin/
+*.exe
+*.test
+*.out
+
+# Local feed databases, with SQLite's WAL side files
+*.db
+*.db-shm
+*.db-wal
+
+# OPML exports hold your subscription list; the temp file is a failed export
+*.opml
+*.opml.tmp
