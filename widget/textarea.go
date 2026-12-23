@@ -11,8 +11,7 @@ import (
 )
 
 // TextArea is a multi-line text field with the same editing keys as Input.
-// Enter breaks the line; ctrl+s submits and esc cancels, since terminals
-// cannot be relied on to tell ctrl+enter from enter. Lines are not wrapped:
+// Enter breaks the line; ctrl+enter or ctrl+s submits and esc cancels. Lines are not wrapped:
 // the cursor's line scrolls sideways, the others are cut.
 type TextArea struct {
 	Placeholder string
@@ -165,7 +164,7 @@ func (t *TextArea) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 		}
 		line := t.lines[t.row]
 		switch m.String() {
-		case "ctrl+s":
+		case "ctrl+enter", "ctrl+s":
 			ctx.Stop()
 			if t.OnSubmit != nil {
 				return t.OnSubmit(ctx, t.Value())

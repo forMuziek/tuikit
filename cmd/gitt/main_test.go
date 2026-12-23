@@ -141,7 +141,7 @@ func TestWorkspaces(t *testing.T) {
 	// A new listed workspace: add a plain directory, then git init it.
 	d.keys("w")
 	d.screen("picker again", "src")
-	d.keys(tea.KeyEnd, tea.KeyEnter)
+	d.keys("New workspace", tea.KeyEnter)
 	d.screen("name prompt", "New workspace: ")
 	d.keys("work", tea.KeyEnter)
 	d.screen("empty workspace", "Created work", "┏━ work ━", "This workspace is empty. a adds a directory.")
@@ -397,7 +397,7 @@ func TestChangesPane(t *testing.T) {
 	d.keys("+")
 	d.screen("all staged", "Staged (3)", "!Unstaged", "!Untracked")
 	d.keys("C")
-	d.screen("editor", "Commit to main · 3 staged", "ctrl+s commits")
+	d.screen("editor", "Commit to main · 3 staged", "ctrl+enter commits")
 	d.keys("Three files")
 	d.keys(tea.KeyEscape)
 	d.screen("draft kept", "!Commit to main")
@@ -408,7 +408,7 @@ func TestChangesPane(t *testing.T) {
 	d.screen("in description", "Body.")
 	d.keys(tea.KeyUp, " now")
 	d.keys(tea.KeyTab, tea.KeyEnter, "Second line.")
-	d.send(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	d.send(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl})
 	d.screen("committed", "Three files now", "Clean")
 	if out, _ := repo.Git(context.Background(), app, "log", "-1", "--format=%B"); out != "Three files now\n\nBody.\nSecond line." {
 		t.Errorf("commit message %q", out)
@@ -1242,7 +1242,7 @@ func TestRebaseContinueWithMessage(t *testing.T) {
 	d.keys("2")
 	d.screen("resolved hint", "staged as resolved · > continues, C edits & continues")
 	d.keys("C")
-	d.screen("continue commit box prefilled", "Continue rebasing feature (1/2)", "feat conflicting commit", "ctrl+s continues")
+	d.screen("continue commit box prefilled", "Continue rebasing feature (1/2)", "feat conflicting commit", "ctrl+enter continues")
 	d.send(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	d.screen("rebase finished", "Finished the rebase in app")
 

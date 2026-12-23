@@ -126,6 +126,12 @@ func TestEditorTyping(t *testing.T) {
 	if !r.e.Modified() {
 		t.Error("not modified")
 	}
+
+	r = newEditorRig(t, "alpha beta gamma")
+	r.key("alt+f", "alt+f")
+	r.want("alpha beta gamma", Pos{0, 10})
+	r.key("alt+b")
+	r.want("alpha beta gamma", Pos{0, 6})
 }
 
 func TestEditorUndo(t *testing.T) {

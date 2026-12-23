@@ -1524,7 +1524,7 @@ func (s *Shell) startCommit(ctx *tui.Ctx, amend bool) tea.Cmd {
 func (s *Shell) openContinueCommit(ctx *tui.Ctx, path, name string, st repo.Status) {
 	doing := st.Doing
 	s.commit.title = "Continue " + doingText(st)
-	s.commit.footHint = "ctrl+s continues · esc cancels"
+	s.commit.footHint = "ctrl+enter continues · esc cancels"
 	s.commit.Set(st.DoingMsg)
 	s.commit.submit = func(ctx *tui.Ctx, v string) tea.Cmd {
 		if strings.TrimSpace(s.commit.subject.Value()) == "" {
@@ -3203,7 +3203,7 @@ func (b *CommitBox) Update(ctx *tui.Ctx, msg tea.Msg) tea.Cmd {
 	if isKey {
 		ctx.Stop()
 		switch key := k.String(); {
-		case key == "ctrl+s":
+		case key == "ctrl+enter" || key == "ctrl+s":
 			return b.submit(ctx, b.Value())
 		case key == "esc":
 			return b.cancel(ctx)
@@ -3257,7 +3257,7 @@ func (b *CommitBox) Render(ctx *tui.Ctx, w, h int) string {
 	}
 	hint := b.footHint
 	if hint == "" {
-		hint = "ctrl+s commits · esc keeps the draft"
+		hint = "ctrl+enter commits · esc keeps the draft"
 	}
 	foot := faint.Render(hint)
 	if n := len([]rune(strings.TrimSpace(b.subject.Value()))); n > 50 {

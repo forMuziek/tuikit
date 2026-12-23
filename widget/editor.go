@@ -595,9 +595,9 @@ func (e *Editor) key(ctx *tui.Ctx, m tea.KeyPressMsg) tea.Cmd {
 		e.move(Pos{}, sel, false)
 	case "ctrl+end":
 		e.move(Pos{last, len(e.lines[last])}, sel, false)
-	case "ctrl+left", "alt+left":
+	case "ctrl+left", "alt+left", "alt+b":
 		e.move(e.wordLeft(e.cur), sel, false)
-	case "ctrl+right", "alt+right":
+	case "ctrl+right", "alt+right", "alt+f":
 		e.move(e.wordRight(e.cur), sel, false)
 	case "ctrl+a":
 		a := Pos{}
